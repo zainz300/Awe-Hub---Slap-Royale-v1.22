@@ -517,7 +517,7 @@ do -- INFO TAB
     end
 
     -- VERSION / FPS / PING TAGS
-    local VersionTag = Window:Tag({ Title = "Version 1.0.0", Icon = "star", Color = Color3.fromRGB(168, 85, 247) })
+    local VersionTag = Window:Tag({ Title = "Version 1.3.1", Icon = "star", Color = Color3.fromRGB(168, 85, 247) })
     local FPSTag = Window:Tag({ Title = "FPS: 0", Color = COLOR_DARK_GREEN })
     local frames, lastTick = 0, tick()
     RunService.RenderStepped:Connect(function()
@@ -826,11 +826,26 @@ end)
 -- Fires Remotes.Item ONLY after the teleport has replicated: setting CFrame
 -- and firing in the same frame means the server still sees your old position
 -- when the collect request arrives -> distance check fails / kick risk.
+local function findItemId(obj, part)
+    local function attr(inst)
+        if not inst then return nil end
+        local ok, v = pcall(function() return inst:GetAttribute("ItemId") end)
+        return ok and v or nil
+    end
+    return attr(part) or attr(obj) or (function()
+        for _, d in ipairs(obj:GetDescendants()) do
+            local v = attr(d)
+            if v ~= nil then return v end
+        end
+        return nil
+    end)()
+end
+
 local function collectItem(obj, root, partRef)
     if not obj then return false end
     local part = partRef or (obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true))
     if not part then return false end
-    local itemId = part:GetAttribute("ItemId") or obj:GetAttribute("ItemId")
+    local itemId = findItemId(obj, part)
     if not itemId or not itemRemote then return false end
     if root then
         -- 1s settle after teleport so the new position replicates, then a
@@ -953,9 +968,35 @@ local function itemMatchesWanted(obj, wanted)
     return false
 end
 
--- Selected mode: teleport to the CLOSEST matching item.
--- All mode: teleport to a RANDOM matching item.
--- Both toggles wait 5s after being enabled before the first teleport.
+-- Travels to the item in smooth steps instead of one instant CFrame jump:
+-- the server sees continuous movement at ~75 studs/s rather than a sudden
+-- displacement in a single replication tick (a common kick trigger).
+local function travelToPart(root, part)
+    if not root or not part or not part.Parent then return false end
+    local targetPos = part.Position + Vector3.new(0, 3, 0)
+    local startPos = root.Position
+    local dist = (targetPos - startPos).Magnitude
+    if dist < 1 then return true end
+    local duration = math.max(dist / 75, 0.15)
+    local startTime = os.clock()
+    while true do
+        if not root.Parent or not part.Parent then return false end
+        local char = player.Character
+        if not char or char:FindFirstChild("HumanoidRootPart") ~= root then return false end
+        local alpha = math.clamp((os.clock() - startTime) / duration, 0, 1)
+        local pos = startPos:Lerp(targetPos, alpha)
+        root.CFrame = CFrame.new(pos, pos + (targetPos - startPos))
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        if alpha >= 1 then break end
+        RunService.Heartbeat:Wait()
+    end
+    return true
+end
+
+-- Selected mode: travel to the CLOSEST matching item.
+-- All mode: travel to a RANDOM matching item.
+-- Both toggles wait 5s after being enabled before the first travel.
 local function teleportToItems(onlyWhitelisted)
     local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
     if not root or not canTeleport() then return false end
@@ -987,9 +1028,7 @@ local function teleportToItems(onlyWhitelisted)
         pick = matches[math.random(#matches)]
     end
     if not pick then return false end
-    root.CFrame = CFrame.new(pick.part.Position + Vector3.new(0,3,0))
-    root.AssemblyLinearVelocity = Vector3.zero
-    root.AssemblyAngularVelocity = Vector3.zero
+    if not travelToPart(root, pick.part) then return false end
     collectItem(pick.obj, root, pick.part)
     if onlyWhitelisted then notify("Auto Teleport (Selected)", "Teleported to " .. pick.obj.Name) end
     return true
@@ -1386,62 +1425,52 @@ local function PerformBoost()
     notify("Speed Boost", "Boost activated! (Power: " .. boostPower .. ", Cooldown: " .. cooldownDuration .. "s)")
 end
 
-local moveSpeed = 25
+local moveSpeed = 16
 local moveSpeedActive = false
-local velocitySpeedConn = nil
+local fastSpeedActive = false
+local speedConn = nil
 
-local function stopVelocitySpeed()
-    if velocitySpeedConn then
-        velocitySpeedConn:Disconnect()
-        velocitySpeedConn = nil
-    end
+-- Speed is applied as velocity in your input direction instead of setting
+-- Humanoid.WalkSpeed: WalkSpeed stays at the normal 16, so a property check
+-- sees nothing unusual. Vertical velocity is preserved (gravity/jumps work).
+-- Note: if the server measures actual displacement speed, very high values
+-- can still flag - keep the slider to safer speeds if kicks persist.
+local function desiredSpeed()
+    if fastSpeedActive then return 95 end
+    if moveSpeedActive then return moveSpeed end
+    return 16
 end
 
-local function startVelocitySpeed()
-    stopVelocitySpeed()
-    velocitySpeedConn = RunService.Heartbeat:Connect(function()
-        if not moveSpeedActive then return end
+local function refreshSpeedEngine()
+    local target = desiredSpeed()
+    if speedConn then speedConn:Disconnect() speedConn = nil end
+    local h0 = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    if h0 then h0.WalkSpeed = 16 end
+    if target <= 16 then return end
+    speedConn = RunService.RenderStepped:Connect(function()
         local char = player.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if not char or char:GetAttribute("Ragdolled") or not hrp or not hum then return end
-
-        local move = hum.MoveDirection
-        if move.Magnitude <= 0 then return end
-
-        local velocity = hrp.AssemblyLinearVelocity
-        local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
-        local speed = hum.WalkSpeed + (tonumber(moveSpeed) or 0)
-
-        if horizontal.Magnitude > speed then
-            horizontal = horizontal.Unit * speed
-            hrp.AssemblyLinearVelocity = Vector3.new(horizontal.X, velocity.Y, horizontal.Z)
-        else
-            local direction = Vector3.new(move.X, 0, move.Z).Unit
-            hrp.AssemblyLinearVelocity = Vector3.new(direction.X * speed, velocity.Y, direction.Z * speed)
-        end
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not hum or not root or hum.Health <= 0 then return end
+        local dir = hum.MoveDirection
+        if dir.Magnitude < 0.05 then return end
+        local flat = Vector3.new(dir.X, 0, dir.Z)
+        if flat.Magnitude < 0.05 then return end
+        local vel = root.AssemblyLinearVelocity
+        root.AssemblyLinearVelocity = Vector3.new(flat.Unit.X * target, vel.Y, flat.Unit.Z * target)
     end)
 end
 
-player.CharacterAdded:Connect(function()
-    if moveSpeedActive then
-        startVelocitySpeed()
-    end
-end)
-
 PlayerSection:Section({Title = "Movement Speed Stuff"})
-current:Paragraph({
-    Title = "Disclaimer",
-    Desc = "13 is the max if you don't want to be kicked, because 13 is ~33 in actual speed."
-})
 current:Slider({
     Flag = "movement_speed_value", -- config saving
     Title = "Movement Speed Value",
-    Value = {Min = 1, Max = 100, Default = 25},
+    Value = {Min = 1, Max = 100, Default = 16},
     Step = 1,
     Callback = function(v)
-        moveSpeed = tonumber(v) or 0
-        notify("Movement Speed", "Value set to " .. moveSpeed)
+        moveSpeed = v
+        refreshSpeedEngine()
+        notify("Movement Speed", "Value set to " .. v)
     end
 })
 current:Toggle({
@@ -1449,38 +1478,19 @@ current:Toggle({
     Title = "Movement Speed",
     Value = false,
     Callback = function(state)
-        moveSpeedActive = state == true
-        if moveSpeedActive then
-            startVelocitySpeed()
-        else
-            stopVelocitySpeed()
-        end
-        notify("Movement Speed", moveSpeedActive and "Enabled" or "Disabled")
+        moveSpeedActive = state
+        refreshSpeedEngine()
+        notify("Movement Speed", state and "Enabled" or "Disabled")
     end
 })
-local fastSpeedActive = false
-local fastConn = nil
 current:Toggle({
     Flag = "fast_speed", -- config saving
     Title = "Fast Speed",
     Value = false,
     Callback = function(state)
         fastSpeedActive = state
-        if state then
-            local h = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
-            if h then h.WalkSpeed = 95 end
-            fastConn = player.CharacterAdded:Connect(function(char)
-                task.wait(0.5)
-                local hum = char:FindFirstChildOfClass("Humanoid")
-                if hum and fastSpeedActive then hum.WalkSpeed = 95 end
-            end)
-            notify("Fast Speed", "Enabled")
-        else
-            if fastConn then fastConn:Disconnect() fastConn = nil end
-            local h = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
-            if h then h.WalkSpeed = 16 end
-            notify("Fast Speed", "Disabled")
-        end
+        refreshSpeedEngine()
+        notify("Fast Speed", state and "Enabled" or "Disabled")
     end
 })
 
@@ -3614,7 +3624,14 @@ local BACKGROUND_IMAGES = {
     ["Nexer Being Anime Girl Image"] = { Id = "rbxassetid://127264210908303", Theme = "Anime" },
     ["GiangPlay Logo"] = { Id = "rbxassetid://124817965445473", Theme = "AWE" },
     ["St1mlx Logo"] = { Id = "rbxassetid://79334735939684", Theme = "Skull" },
-    ["Tiny Zain Image"] = { Id = "rbxassetid://115586703397685", Theme = "Dark" }
+    ["Tiny Zain Image"] = { Id = "rbxassetid://115586703397685", Theme = "Dark" },
+    ["Nexer's Stuff"] = { Id = "rbxassetid://76879586377023", Theme = "Nexer" },
+    ["Kiet Scripter"] = { Id = "rbxassetid://84766511390521", Theme = "Dark" },
+    ["Astroware"] = { Id = "rbxassetid://81577771690077", Theme = "Ocean Blue" },
+    ["Nexer Server"] = { Id = "rbxassetid://94408637553201", Theme = "Nexer" },
+    ["Astrolord Logo"] = { Id = "rbxassetid://98962980824535", Theme = "Ocean Blue" },
+    ["Nexer being goth girl"] = { Id = "rbxassetid://125466409433923", Theme = "Skull" },
+    ["Nexer they ate them"] = { Id = "rbxassetid://136401684748397", Theme = "Nexer" }
 }
 
 local function applyBackgroundImage(id)
@@ -4303,7 +4320,32 @@ do -- CHANGELOGS TAB
         return string.format("rgb(%d,%d,%d)", math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
     end
     local greenTag = rgbStr(COLOR_GREEN)
+    local grayTag = rgbStr(Color3.fromRGB(170, 170, 170))
     local lightGreenTag = rgbStr(COLOR_LIGHT_GREEN)
+    local yellowTag = rgbStr(COLOR_YELLOW)
+
+    local function colorChangelogLines(lines)
+        local out = {}
+        for _, line in ipairs(lines) do
+            local tag = string.sub(line, 1, 3) == "[x]" and yellowTag or lightGreenTag
+            table.insert(out, '<font color="' .. tag .. '">' .. line .. "</font>")
+        end
+        return out
+    end
+
+    local changelog131Lines = {
+        "[x] Fixed Script Having NoSession Error",
+        "[x] Fixed Auto Collect Items Stuff",
+        "[x] Fixed WalkSpeed Changer Stuff",
+        "[+] Added 8 More Backgrounds",
+    }
+
+    ChangelogSection:Paragraph({
+        Title = 'Version: 1.3.1 <font color="' .. greenTag .. '">(Current)</font>',
+        Desc = table.concat(colorChangelogLines(changelog131Lines), "\n"),
+        Image = "rbxassetid://15315284749",
+        ImageSize = 50,
+    })
 
     local changelogLines = {
         "[+] Released Script",
@@ -4317,15 +4359,11 @@ do -- CHANGELOGS TAB
         "[+] Added Settings Tab With 69 Features",
         "[+] Added Changelogs Tab With 1 Feature",
     }
-    local changelogDesc = {}
-    for _, line in ipairs(changelogLines) do
-        table.insert(changelogDesc, '<font color="' .. lightGreenTag .. '">' .. line .. "</font>")
-    end
-
     ChangelogSection:Paragraph({
-        Title = 'Version: 1.0.0 <font color="' .. greenTag .. '">(Current)</font>',
-        Desc = table.concat(changelogDesc, "\n"),
+        Title = 'Version: 1.0.0 <font color="' .. grayTag .. '">(Previous)</font>',
+        Desc = table.concat(colorChangelogLines(changelogLines), "\n"),
         Image = "rbxassetid://15315284749",
         ImageSize = 50,
     })
 end -- CHANGELOGS TAB
+
